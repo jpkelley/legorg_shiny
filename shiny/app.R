@@ -6,12 +6,16 @@ section_choices <- c(
   "Section 3 (Kelley)" = "section_03"
 )
 section_urls <- c(
-  section_02 = "https://docs.google.com/spreadsheets/d/1iO3m9L78DBxisYAwedIP42Crnm0s3wXB0zrdeMLnWKU/edit?usp=sharing",
-  section_03 = "https://docs.google.com/spreadsheets/d/1GVIVv2VpCrqhlT2piQxm2O4-JnUbdGCwTiqweckgIYk/edit?usp=sharing"
+  section_02 = "https://docs.google.com/spreadsheets/d/1D_54zKSHltcjNAEF1MNMTfGr0o_UzTM1pbXYY2hPrRQ/edit?usp=sharing",
+  section_03 = "https://docs.google.com/spreadsheets/d/1dsNfpr7KrLNz_pr8hi6FWGU40kyRGfcsm7SIZg7PwK8/edit?usp=sharing"
 )
 
-generations <- 1:5
-first_rows <- c(10L, 29L, 48L, 67L, 86L)
+original_generations <- 1:5
+first_rows <- c(10L, 29L, 48L, 67L, 86L, 106L, 115L, 124L, 133L, 142L)
+generations <- seq_along(first_rows)
+input_first_row <- 10L
+input_last_row <- max(first_rows) + 4L
+extension_status_row <- 100L
 table_pattern <- "^table_[0-9]+$"
 treatment_colors <- c("Blue at Position 2" = "#174679",
                       "Pink at Position 2" = "#8D245A",
@@ -44,11 +48,11 @@ table_order <- function(tabs) {
   tabs[order(as.numeric(sub("^table_", "", tabs)), tabs)]
 }
 
-# In C10:H90, D is Position 2 and H is median distance.
+# In B10:H146, B contains extension status, D is Position 2, and H is median distance.
 extract_table <- function(values, table, treatment) {
   expected <- switch(treatment, "Blue at Position 2" = "blue",
                      "Pink at Position 2" = "pink", NULL)
-  position2 <- tolower(trimws(values[1:5, 2]))
+  position2 <- tolower(trimws(values[1:5, 3]))
   setup <- if (is.null(expected)) {
     "Random starting colors"
   } else if (all(!is.na(position2) & position2 == expected)) {
@@ -56,10 +60,15 @@ extract_table <- function(values, table, treatment) {
   } else {
     paste("Set D10:D14 to", expected)
   }
-  rows <- unlist(lapply(first_rows, function(r) r - 10L + 1:5))
-  distance <- suppressWarnings(as.numeric(values[rows, 6]))
+  rows <- rep(first_rows - input_first_row, each = 5L) + rep(1:5, times = length(first_rows))
+  generation <- rep(generations, each = 5L)
+  distance <- suppressWarnings(as.numeric(values[rows, 7]))
   distance[!is.finite(distance) | distance < 0] <- NA_real_
-  data.frame(table, treatment, setup, generation = rep(generations, each = 5),
+  status <- values[extension_status_row - input_first_row + 1L, 1]
+  extension_valid <- !is.na(status) &&
+    grepl("^(Scenario locked:|Extension complete\\.)", trimws(status))
+  if (!extension_valid) distance[generation > max(original_generations)] <- NA_real_
+  data.frame(table, treatment, setup, generation,
              legorg = rep(1:5, times = 5), distance_mm = distance)
 }
 
@@ -87,13 +96,13 @@ read_google <- function(id, assignments, tabs = NULL) {
     tabs <- tabs[tabs %in% assignments$table]
     if (!length(tabs)) stop("None of the assigned table tabs were found in this workbook.")
   }
-  ranges <- sprintf("'%s'!C10:H90", tabs)
+  ranges <- sprintf("'%s'!B%d:H%d", tabs, input_first_row, input_last_row)
   result <- sheet_call("sheets.spreadsheets.values.batchGet",
                        list(spreadsheetId = id, valueRenderOption = "UNFORMATTED_VALUE"),
                        ranges = ranges)
   if (length(result$valueRanges) != length(tabs)) stop("Google returned an incomplete set of tabs.")
   blocks <- Map(function(block, name) {
-    values <- matrix(NA_character_, 81, 6)
+    values <- matrix(NA_character_, input_last_row - input_first_row + 1L, 7L)
     for (i in seq_along(block$values)) {
       entries <- vapply(block$values[[i]], function(x) {
         if (is.null(x) || !length(x)) NA_character_ else as.character(x)[1]
@@ -121,7 +130,7 @@ table_means <- function(d) {
 class_summary <- function(d) {
   groups <- unique(d$treatment)
   do.call(rbind, lapply(groups, function(group) {
-    do.call(rbind, lapply(generations, function(g) {
+    do.call(rbind, lapply(original_generations, function(g) {
       rows <- d[d$treatment == group & d$generation == g, ]
       values <- rows$distance_mm[rows$complete]
       data.frame(treatment = group, generation = g,
@@ -158,6 +167,7 @@ draw_colored_strips <- function(plot, colors) {
 }
 
 density_plot <- function(d, bandwidth = 4, cap = 60) {
+  d <- d[d$generation %in% original_generations, ]
   counts <- class_summary(d)
   counts <- counts[counts$n > 0, ]
   if (nrow(counts)) {
@@ -281,6 +291,7 @@ server <- function(input, output, session) {
     d <- data()
     d$table <- factor(d$table, levels = table_order(unique(d$table)))
     means <- table_means(d)
+    max_generation <- if (nrow(means)) max(means$generation) else max(original_generations)
     table_info <- unique(d[, c("table", "treatment")])
     table_ids <- as.character(table_info$table)
     table_labels <- paste0("Table ", sub("^table_", "", table_ids), "\n",
@@ -295,12 +306,17 @@ server <- function(input, output, session) {
       geom_point(data = means, aes(colour = treatment), size = 2) +
       facet_wrap(~table, ncol = 5, drop = FALSE,
                  labeller = labeller(table = as_labeller(labels_by_table))) +
-      scale_x_continuous(breaks = generations, limits = c(.8, 5.2)) +
+      scale_x_continuous(breaks = seq_len(max_generation),
+                         limits = c(.8, max_generation + .2)) +
       scale_colour_manual(values = treatment_colors) +
       labs(x = "Generation", y = "trait value (distance)") +
       theme_minimal(base_size = 12) +
       theme(legend.position = "none", panel.grid.minor = element_blank(),
             strip.text = element_text(face = "bold"))
+    if (max_generation > max(original_generations)) {
+      p <- p + geom_vline(xintercept = 5.5, colour = "#C62828",
+                          linetype = "dotted", linewidth = .7)
+    }
     draw_colored_strips(p, colors_by_label)
   }, res = 105)
   output$summary <- renderTable(class_summary(data()), digits = 1, na = "—")
